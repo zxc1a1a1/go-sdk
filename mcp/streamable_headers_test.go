@@ -10,7 +10,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -1701,7 +1703,7 @@ func TestValidateParamHeaders_IntegerComparison(t *testing.T) {
 				Method: "tools/call",
 				Params: mustMarshal(&CallToolParams{Name: "test", Arguments: args}),
 			}
-			err := validateParamHeaders(header, msg, tool)
+			err := validateParamHeaders(header, msg, extractParamHeaderAnnotations(tool))
 			if tt.wantErr && err == nil {
 				t.Errorf("validateParamHeaders() = nil, want error")
 			}
@@ -1750,7 +1752,7 @@ func TestValidateParamHeaders_RepeatedArguments(t *testing.T) {
 			header := http.Header{}
 			header.Set(paramHeaderPrefix+"Region", "us")
 			msg := &jsonrpc.Request{Method: "tools/call", Params: json.RawMessage(tt.params)}
-			err := validateParamHeaders(header, msg, tool)
+			err := validateParamHeaders(header, msg, extractParamHeaderAnnotations(tool))
 			if tt.wantErr && err == nil {
 				t.Errorf("validateParamHeaders() = nil, want error")
 			}
@@ -1788,14 +1790,14 @@ func TestValidateParamHeaders_NestedArguments(t *testing.T) {
 		Method: "tools/call",
 		Params: mustMarshal(&CallToolParams{Name: "test", Arguments: args}),
 	}
-	if err := validateParamHeaders(header, msg, tool); err != nil {
+	if err := validateParamHeaders(header, msg, extractParamHeaderAnnotations(tool)); err != nil {
 		t.Errorf("validateParamHeaders() = %v, want nil", err)
 	}
 
 	// Mismatched nested value should fail.
 	args["config"].(map[string]any)["region"] = "eu-west1"
 	msg.Params = mustMarshal(&CallToolParams{Name: "test", Arguments: args})
-	if err := validateParamHeaders(header, msg, tool); err == nil {
+	if err := validateParamHeaders(header, msg, extractParamHeaderAnnotations(tool)); err == nil {
 		t.Error("validateParamHeaders() = nil, want error for mismatched nested value")
 	}
 }
@@ -1836,7 +1838,7 @@ func TestValidateParamHeaders_EmptyString(t *testing.T) {
 				Method: "tools/call",
 				Params: mustMarshal(&CallToolParams{Name: "test", Arguments: tt.args}),
 			}
-			err := validateParamHeaders(header, msg, tool)
+			err := validateParamHeaders(header, msg, extractParamHeaderAnnotations(tool))
 			if tt.wantErr == "" {
 				if err != nil {
 					t.Errorf("validateParamHeaders() = %v, want nil", err)
@@ -1882,7 +1884,7 @@ func TestValidateParamHeaders_InvalidCharacters(t *testing.T) {
 				Method: "tools/call",
 				Params: mustMarshal(&CallToolParams{Name: "test", Arguments: map[string]any{"region": tt.arg}}),
 			}
-			err := validateParamHeaders(header, msg, tool)
+			err := validateParamHeaders(header, msg, extractParamHeaderAnnotations(tool))
 			if gotErr := err != nil; gotErr != tt.wantErr {
 				t.Errorf("validateParamHeaders() = %v, want error: %t", err, tt.wantErr)
 			}
@@ -1913,7 +1915,9 @@ func TestParamHeaderEmptyStringRoundTrip(t *testing.T) {
 	if got := header.Values(paramHeaderPrefix + "Region"); len(got) != 1 || got[0] != "" {
 		t.Fatalf("Mcp-Param-Region = %q, want one empty value", got)
 	}
-	lookup := func(string) (*serverTool, bool) { return &serverTool{tool: tool}, true }
+	lookup := func(string) (*serverTool, bool) {
+		return &serverTool{tool: tool, paramHeaders: extractParamHeaderAnnotations(tool)}, true
+	}
 	if err := validateMcpHeaders(header, msg, lookup); err != nil {
 		t.Errorf("validateMcpHeaders() on client-generated headers = %v, want nil", err)
 	}
@@ -2035,10 +2039,10 @@ func TestParamHeaderAnnotationsWithNonStringTypes(t *testing.T) {
 			msg := &jsonrpc.Request{Method: "tools/call", Params: params}
 			mismatch := http.Header{}
 			mismatch.Set(paramHeaderPrefix+"Region", "eu-west1")
-			if err := validateParamHeaders(mismatch, msg, tool); err == nil {
+			if err := validateParamHeaders(mismatch, msg, extractParamHeaderAnnotations(tool)); err == nil {
 				t.Error("validateParamHeaders() with mismatched header = nil, want error")
 			}
-			if err := validateParamHeaders(http.Header{}, msg, tool); err == nil {
+			if err := validateParamHeaders(http.Header{}, msg, extractParamHeaderAnnotations(tool)); err == nil {
 				t.Error("validateParamHeaders() with missing header = nil, want error")
 			}
 		})
@@ -2100,7 +2104,7 @@ func TestValidateMcpHeadersRepeated(t *testing.T) {
 	}
 	lookup := func(name string) (*serverTool, bool) {
 		if name == tool.Name {
-			return &serverTool{tool: tool}, true
+			return &serverTool{tool: tool, paramHeaders: extractParamHeaderAnnotations(tool)}, true
 		}
 		return nil, false
 	}
@@ -2146,5 +2150,80 @@ func TestValidateMcpHeadersRepeated(t *testing.T) {
 				t.Errorf("validateMcpHeaders() = %q, want substring %q", err, want)
 			}
 		})
+	}
+}
+
+type countingInputSchema struct {
+	raw      json.RawMessage
+	marshals atomic.Int32
+}
+
+func (s *countingInputSchema) MarshalJSON() ([]byte, error) {
+	s.marshals.Add(1)
+	return s.raw, nil
+}
+
+func TestAddToolExtractsParamHeadersOnce(t *testing.T) {
+	plainSchema := &countingInputSchema{
+		raw: json.RawMessage(`{"type":"object","properties":{"text":{"type":"string"}}}`),
+	}
+	annotatedSchema := &countingInputSchema{
+		raw: json.RawMessage(`{"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Region"}}}`),
+	}
+	srv := NewServer(&Implementation{Name: "test", Version: "1.0.0"}, nil)
+	handler := func(context.Context, *CallToolRequest) (*CallToolResult, error) {
+		return &CallToolResult{Content: []Content{&TextContent{Text: "ok"}}}, nil
+	}
+	srv.AddTool(&Tool{Name: "plain", InputSchema: plainSchema}, handler)
+	srv.AddTool(&Tool{Name: "query", InputSchema: annotatedSchema}, handler)
+	plainSchema.marshals.Store(0)
+	annotatedSchema.marshals.Store(0)
+
+	h := NewStreamableHTTPHandler(func(*http.Request) *Server { return srv },
+		&StreamableHTTPOptions{Stateless: true, JSONResponse: true})
+	defer h.closeAll()
+
+	call := func(toolName, paramHeader, paramVal string) int {
+		body := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":%q,"arguments":{"region":"us-west1","text":"hi"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"c","version":"1"},"io.modelcontextprotocol/clientCapabilities":{}}}}`, toolName)
+		r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/mcp", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Accept", "application/json, text/event-stream")
+		r.Header.Set(protocolVersionHeader, minVersionForStandardHeaders)
+		r.Header.Set(methodHeader, "tools/call")
+		r.Header.Set(nameHeader, toolName)
+		if paramHeader != "" {
+			r.Header.Set(paramHeader, paramVal)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w.Code
+	}
+
+	if code := call("plain", "", ""); code != http.StatusOK {
+		t.Fatalf("plain call status = %d, want 200", code)
+	}
+	if code := call("query", paramHeaderPrefix+"Region", "us-west1"); code != http.StatusOK {
+		t.Fatalf("valid annotated call status = %d, want 200", code)
+	}
+	if code := call("query", paramHeaderPrefix+"Region", "eu-west1"); code != http.StatusBadRequest {
+		t.Fatalf("mismatched header status = %d, want 400", code)
+	}
+	if got := plainSchema.marshals.Load(); got != 0 {
+		t.Errorf("plain InputSchema was marshaled %d times during tools/call, want 0", got)
+	}
+	if got := annotatedSchema.marshals.Load(); got != 0 {
+		t.Errorf("annotated InputSchema was marshaled %d times during tools/call, want 0", got)
+	}
+
+	// Replacing the tool via AddTool must refresh the cached bindings.
+	srv.AddTool(&Tool{
+		Name:        "query",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Zone"}}}`),
+	}, handler)
+	if code := call("query", paramHeaderPrefix+"Region", "us-west1"); code != http.StatusBadRequest {
+		t.Fatalf("stale header after tool replacement: status = %d, want 400", code)
+	}
+	if code := call("query", paramHeaderPrefix+"Zone", "us-west1"); code != http.StatusOK {
+		t.Fatalf("updated header after tool replacement: status = %d, want 200", code)
 	}
 }

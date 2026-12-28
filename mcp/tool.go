@@ -61,8 +61,9 @@ type ToolHandlerFor[In, Out any] func(_ context.Context, request *CallToolReques
 
 // A serverTool is a tool definition that is bound to a tool handler.
 type serverTool struct {
-	tool    *Tool
-	handler ToolHandler
+	tool         *Tool
+	handler      ToolHandler
+	paramHeaders []paramHeaderBinding
 }
 
 // applySchema validates whether data is valid JSON according to the provided
